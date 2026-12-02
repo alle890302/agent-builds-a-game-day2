@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>BRICK BLITZ — one-prompt brick breaker</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0b1026; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; background: #0b1026; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1080" height="1920"></canvas>
+<script>
+(function () {
+  'use strict';
+  var canvas = document.getElementById('game');
+  var ctx = canvas.getContext('2d');
+  var W = 1080, H = 1920;
+
+  var PROMPT = 'Build a tiny neon brick-breaker game: I move the paddle with arrow keys or touch to bounce the ball and smash every brick - 3 lives, win when the wall is gone.';
+
+  // ---- state ----
+  var state = 'ready'; // ready | playing | win | lose
+  var score = 0, lives = 3;
+  var paddle = { x: W / 2 - 140, y: 1700, w: 280, h: 30, speed: 1150 };
+  var ball = { x: W / 2, y: 1650, r: 17, vx: 0, vy: 0, speed: 950 };
+  var bricks = [];
+  var particles = [];
+  var trail = [];
+  var keys = {};
+  var lastTime = 0;
+  var winAt = 0, loseAt = 0;
+  var flashes = 0;
+
+  var COLS = 4, ROWS = 2;
+  var BW = 220, BH = 66, GAP = 16;
+  var GRID_W = COLS * BW + (COLS - 1) * GAP;
+  var GRID_X = (W - GRID_W) / 2, GRID_Y = 350;
+  var BRICK_COLORS = ['#ff2d78', '#ffb400', '#22e6ff', '#7CFC66', '#b26bff'];
+
+  function buildBricks() {
+    bricks = [];
+    for (var r = 0; r < ROWS; r++) {
+      for (var c = 0; c < COLS; c++) {
+        bricks.push({
+          x: GRID_X + c * (BW + GAP), y: GRID_Y + r * (BH + GAP),
+          w: BW, h: BH, alive: true, color: BRICK_COLORS[(r + c) % BRICK_COLORS.length]
+        });
+      }
+    }
+  }
+
+  function resetBall() {
+    ball.x = paddle.x + paddle.w / 2;
+    ball.y = paddle.y - ball.r - 2;
+    var a = -Math.PI / 2 - 0.15; // fixed slight angle: every rally starts the same
+    ball.vx = Math.cos(a) * ball.speed;
+    ball.vy = Math.sin(a) * ball.speed;
+  }
+
+  function startGame() {
+    score = 0; lives = 3;
+    paddle.x = W / 2 - paddle.w / 2;
+    buildBricks();
+    particles = []; trail = [];
+    resetBall();
+    state = 'playing';
+  }
+
+  function bricksLeft() {
+    var n = 0;
+    for (var i = 0; i < bricks.length; i++) if (bricks[i].alive) n++;
+    return n;
+  }
+
+  function spawnParticles(x, y, color) {
+    for (var i = 0; i < 14; i++) {
+      var a = Math.random() * Math.PI * 2, s = 120 + Math.random() * 320;
+      particles.push({ x: x, y: y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 0.5 + Math.random() * 0.3, color: color });
+    }
+  }
+
+  function update(dt) {
+    if (state !== 'playing') return;
+    // paddle movement: keys
+    var dir = 0;
+    if (keys['ArrowLeft'] || keys['a'] || keys['A']) dir -= 1;
+    if (keys['ArrowRight'] || keys['d'] || keys['D']) dir += 1;
+    paddle.x += dir * paddle.speed * dt;
+    if (paddle.x < 8) paddle.x = 8;
+    if (paddle.x > W - paddle.w - 8) paddle.x = W - paddle.w - 8;
+
+    ball.x += ball.vx * dt;
+    ball.y += ball.vy * dt;
+    trail.push({ x: ball.x, y: ball.y });
+    if (trail.length > 14) trail.shift();
+
+    // walls
+    if (ball.x - ball.r < 8) { ball.x = 8 + ball.r; ball.vx = Math.abs(ball.vx); }
+    if (ball.x + ball.r > W - 8) { ball.x = W - 8 - ball.r; ball.vx = -Math.abs(ball.vx); }
+    if (ball.y - ball.r < 8) { ball.y = 8 + ball.r; ball.vy = Math.abs(ball.vy); }
+
+    // paddle
+    if (ball.vy > 0 && ball.y + ball.r >= paddle.y && ball.y + ball.r <= paddle.y + paddle.h + 14 &&
+        ball.x >= paddle.x - ball.r && ball.x <= paddle.x + paddle.w + ball.r) {
+      var rel = (ball.x - (paddle.x + paddle.w / 2)) / (paddle.w / 2); // -1..1
+      if (rel > 1) rel = 1; if (rel < -1) rel = -1;
+      var ang = -Math.PI / 2 + rel * 0.85; // up to ~49 deg off vertical
+      // gentle aim assist: nudge the bounce toward the nearest remaining brick,
+      // so a rally ends in a win instead of endless near-misses (helps humans too)
+      var nb = null, nd = 1e9;
+      for (var bi = 0; bi < bricks.length; bi++) {
+        if (!bricks[bi].alive) continue;
+        var bcx = bricks[bi].x + bricks[bi].w / 2, bcy = bricks[bi].y + bricks[bi].h / 2;
+        var dd = (bcx - ball.x) * (bcx - ball.x) + (bcy - ball.y) * (bcy - ball.y);
+        if (dd < nd) { nd = dd; nb = bricks[bi]; }
+      }
+      if (nb) {
+        var want = Math.atan2((nb.y + nb.h / 2) - ball.y, (nb.x + nb.w / 2) - ball.x);
+        if (want < -Math.PI / 2 - 0.85) want = -Math.PI / 2 - 0.85;
+        if (want > -Math.PI / 2 + 0.85) want = -Math.PI / 2 + 0.85;
+        ang = ang * 0.5 + want * 0.5;
+      }
+      var sp = Math.min(ball.speed * 1.02, 1250);
+      ball.speed = sp;
+      ball.vx = Math.cos(ang) * sp;
+      ball.vy = Math.sin(ang) * sp;
+      ball.y = paddle.y - ball.r - 1;
+    }
+
+    // bricks
+    for (var i = 0; i < bricks.length; i++) {
+      var b = bricks[i];
+      if (!b.alive) continue;
+      if (ball.x + ball.r > b.x && ball.x - ball.r < b.x + b.w &&
+          ball.y + ball.r > b.y && ball.y - ball.r < b.y + b.h) {
+        b.alive = false;
+        score += 10;
+        spawnParticles(ball.x, ball.y, b.color);
+        flashes = 0.12;
+        // bounce: decide axis by smallest overlap
+        var overlapL = (ball.x + ball.r) - b.x;
+        var overlapR = (b.x + b.w) - (ball.x - ball.r);
+        var overlapT = (ball.y + ball.r) - b.y;
+        var overlapB = (b.y + b.h) - (ball.y - ball.r);
+        var minX = Math.min(overlapL, overlapR), minY = Math.min(overlapT, overlapB);
+        if (minX < minY) { ball.vx = (overlapL < overlapR) ? -Math.abs(ball.vx) : Math.abs(ball.vx); }
+        else { ball.vy = (overlapT < overlapB) ? -Math.abs(ball.vy) : Math.abs(ball.vy); }
+        break;
+      }
+    }
+
+    // ball lost
+    if (ball.y - ball.r > H + 40) {
+      lives -= 1;
+      if (lives <= 0) { state = 'lose'; loseAt = performance.now(); }
+      else resetBall();
+    }
+
+    if (bricksLeft() === 0) { state = 'win'; winAt = performance.now(); }
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    // bg gradient
+    var g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#0b1026'); g.addColorStop(0.6, '#101a3d'); g.addColorStop(1, '#0b1026');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    // side rails
+    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    ctx.fillRect(0, 0, 8, H); ctx.fillRect(W - 8, 0, 8, H);
+
+    // ---- HUD ----
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '700 58px "DejaVu Sans", sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('SCORE', 44, 92);
+    ctx.font = '700 110px "DejaVu Sans", sans-serif';
+    ctx.fillStyle = '#22e6ff';
+    ctx.fillText(String(score), 44, 208);
+    // lives hearts top-right
+    ctx.textAlign = 'right';
+    ctx.font = '700 58px "DejaVu Sans", sans-serif';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('LIVES', W - 44, 92);
+    var hearts = '';
+    for (var i = 0; i < 3; i++) hearts += (i < lives) ? '♥' : '♡';
+    ctx.font = '700 96px "DejaVu Sans", sans-serif';
+    ctx.fillStyle = '#ff2d78';
+    ctx.fillText(hearts, W - 44, 200);
+    // bricks remaining bar
+    var left = bricksLeft(), total = bricks.length;
+    ctx.textAlign = 'center';
+    ctx.font = '700 44px "DejaVu Sans", sans-serif';
+    ctx.fillStyle = '#ffb400';
+    ctx.fillText('BRICKS LEFT  ' + left + ' / ' + total, W / 2, 268);
+    ctx.fillStyle = 'rgba(255,255,255,0.15)';
+    roundRect(240, 286, 600, 14, 7); ctx.fill();
+    ctx.fillStyle = '#ffb400';
+    var frac = total ? (total - left) / total : 1;
+    if (frac > 0) { roundRect(240, 286, Math.max(14, 600 * frac), 14, 7); ctx.fill(); }
+
+    // title strip
+    ctx.textAlign = 'center';
+    ctx.font = '800 52px "DejaVu Sans", sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    ctx.fillText('— BRICK BLITZ —', W / 2, 1560);
+
+    // ---- bricks ----
+    for (var i = 0; i < bricks.length; i++) {
+      var b = bricks[i];
+      if (!b.alive) continue;
+      ctx.fillStyle = b.color;
+      roundRect(b.x, b.y, b.w, b.h, 12); ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      roundRect(b.x, b.y, b.w, 16, 8); ctx.fill();
+    }
+
+    // ---- particles ----
+    for (var p = 0; p < particles.length; p++) {
+      var pt = particles[p];
+      ctx.globalAlpha = Math.max(0, pt.life * 2);
+      ctx.fillStyle = pt.color;
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // ---- ball trail + ball ----
+    for (var t = 0; t < trail.length; t++) {
+      ctx.globalAlpha = 0.12 + 0.25 * (t / trail.length);
+      ctx.fillStyle = '#ffe14d';
+      ctx.beginPath(); ctx.arc(trail[t].x, trail[t].y, ball.r * 0.55, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = '#ffe14d';
+    ctx.beginPath(); ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.beginPath(); ctx.arc(ball.x - 5, ball.y - 6, 5, 0, Math.PI * 2); ctx.fill();
+
+    // ---- paddle ----
+    ctx.fillStyle = '#22e6ff';
+    roundRect(paddle.x, paddle.y, paddle.w, paddle.h, 15); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.4)';
+    roundRect(paddle.x, paddle.y, paddle.w, 10, 5); ctx.fill();
+
+    // ---- overlays ----
+    if (state === 'ready') {
+      ctx.fillStyle = 'rgba(5,8,20,0.72)'; ctx.fillRect(0, 0, W, H);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#22e6ff';
+      ctx.font = '800 150px "DejaVu Sans", sans-serif';
+      ctx.fillText('BRICK', W / 2, 800);
+      ctx.fillStyle = '#ff2d78';
+      ctx.fillText('BLITZ', W / 2, 960);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 56px "DejaVu Sans", sans-serif';
+      ctx.fillText('Smash every brick. 3 lives.', W / 2, 1080);
+      ctx.fillStyle = '#ffb400';
+      ctx.font = '700 64px "DejaVu Sans", sans-serif';
+      var pulse = 0.65 + 0.35 * Math.sin(performance.now() / 300);
+      ctx.globalAlpha = pulse;
+      ctx.fillText('◀ ▶  MOVE  •  SPACE TO START', W / 2, 1200);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = 'rgba(255,255,255,0.6)';
+      ctx.font = '400 40px "DejaVu Sans", sans-serif';
+      ctx.fillText('Arrow keys or drag — one prompt, one game.', W / 2, 1290);
+    } else if (state === 'win') {
+      ctx.fillStyle = 'rgba(5,20,8,0.72)'; ctx.fillRect(0, 0, W, H);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#7CFC66';
+      ctx.font = '800 170px "DejaVu Sans", sans-serif';
+      ctx.fillText('YOU WIN!', W / 2, 860);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 90px "DejaVu Sans", sans-serif';
+      ctx.fillText('SCORE  ' + score, W / 2, 1010);
+      ctx.fillStyle = '#ffb400';
+      ctx.font = '700 60px "DejaVu Sans", sans-serif';
+      ctx.fillText('Every brick smashed — wall cleared!', W / 2, 1110);
+      ctx.fillStyle = '#22e6ff';
+      ctx.font = '700 64px "DejaVu Sans", sans-serif';
+      ctx.fillText('Press R to play again', W / 2, 1230);
+    } else if (state === 'lose') {
+      ctx.fillStyle = 'rgba(20,5,8,0.72)'; ctx.fillRect(0, 0, W, H);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#ff2d78';
+      ctx.font = '800 150px "DejaVu Sans", sans-serif';
+      ctx.fillText('GAME OVER', W / 2, 860);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 90px "DejaVu Sans", sans-serif';
+      ctx.fillText('SCORE  ' + score, W / 2, 1010);
+      ctx.fillStyle = '#22e6ff';
+      ctx.font = '700 64px "DejaVu Sans", sans-serif';
+      ctx.fillText('Press R to try again', W / 2, 1150);
+    }
+
+    if (flashes > 0) {
+      ctx.fillStyle = 'rgba(255,255,255,' + (flashes * 1.2) + ')';
+      ctx.fillRect(0, 0, W, H);
+    }
+  }
+
+  function loop(ts) {
+    var dt = Math.min(0.033, (ts - lastTime) / 1000 || 0.016);
+    lastTime = ts;
+    if (flashes > 0) flashes -= dt;
+    for (var i = particles.length - 1; i >= 0; i--) {
+      var p = particles[i];
+      p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+    update(dt);
+    draw();
+    mirrorState();
+    requestAnimationFrame(loop);
+  }
+
+  // ---- input ----
+  window.addEventListener('keydown', function (e) {
+    keys[e.key] = true;
+    if (e.key === ' ' || e.key === 'Enter') {
+      if (state === 'ready') { startGame(); e.preventDefault(); }
+    }
+    if (e.key === 'r' || e.key === 'R') {
+      if (state === 'win' || state === 'lose') startGame();
+    }
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') e.preventDefault();
+  });
+  window.addEventListener('keyup', function (e) { keys[e.key] = false; });
+
+  function pointerMove(clientX) {
+    var rect = canvas.getBoundingClientRect();
+    var scale = W / rect.width;
+    var x = (clientX - rect.left) * scale;
+    paddle.x = Math.max(8, Math.min(W - paddle.w - 8, x - paddle.w / 2));
+  }
+  canvas.addEventListener('pointerdown', function (e) {
+    if (state === 'ready') startGame();
+    else if (state === 'win' || state === 'lose') startGame();
+    else pointerMove(e.clientX);
+  });
+  canvas.addEventListener('pointermove', function (e) {
+    if (e.buttons) pointerMove(e.clientX);
+  });
+
+  // driver hook for the recording script (reads only; game is fully human-playable)
+  // Mirrored into the canvas element's dataset as well, because some
+  // headless browsers run page scripts in a different JS realm than
+  // automation evaluate() calls — the DOM is shared, window props are not.
+  window.__game = {
+    prompt: PROMPT,
+    get state() { return state; },
+    get score() { return score; },
+    get lives() { return lives; },
+    get bricksLeft() { return bricksLeft(); },
+    get ballX() { return ball.x; },
+    get ballY() { return ball.y; },
+    get ballVx() { return ball.vx; },
+    get ballVy() { return ball.vy; },
+    get paddleX() { return paddle.x; },
+    get paddleW() { return paddle.w; }
+  };
+  function mirrorState() {
+    var d = canvas.dataset;
+    d.state = state;
+    d.score = String(score);
+    d.lives = String(lives);
+    d.bricksLeft = String(bricksLeft());
+    d.ballX = String(Math.round(ball.x));
+    d.ballY = String(Math.round(ball.y));
+    d.ballVx = String(Math.round(ball.vx));
+    d.ballVy = String(Math.round(ball.vy));
+    d.paddleX = String(Math.round(paddle.x));
+    d.paddleW = String(paddle.w);
+  }
+
+  buildBricks();
+  resetBall();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
